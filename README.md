@@ -652,7 +652,7 @@ uvicorn app.main:app --reload --port 8001
 
 ## In-store AI chat
 
-Run the existing backend and the Next.js app from the `web` directory. Add
+Run the existing backend from `backend` and the Next.js app from `web`. Add
 `GROQ_API_KEY` to the backend environment or its ignored `.env` file.
 `GROQ_MODEL` defaults to `openai/gpt-oss-20b`. If you override it, use a Groq
 model that supports strict JSON Schema structured outputs. The backend needs
@@ -661,10 +661,13 @@ HTTPS access to `api.groq.com`. MongoDB and Clerk are required as usual.
 Sign in and select **AI** in the store header, or open `/chat`. Try “Suggest
 snacks under ₹200,” “Add two of the first item,” or “Show my orders.” Chat uses
 the same catalog, recommendations, cart, purchasing agents, and orders as the
-store and MCP. Cart changes require a button click. **Review checkout** opens
-the shared cart to complete payment with agent balance or Razorpay. Conversation
-text is sent to Groq to interpret requests. Keep payment details and credentials
-out of chat.
+store and MCP. Confirm cart changes on the product or cart card. **Review
+checkout** shows live prices, delivery, and agent policy checks in chat.
+Confirm payment there with agent balance or open Razorpay's payment dialog.
+Razorpay checkout needs the backend's existing Razorpay settings.
+
+Groq interprets the conversation and uses public catalog details to explain
+product suggestions. Enter payment information only in the Razorpay dialog.
 
 ## MCP server
 

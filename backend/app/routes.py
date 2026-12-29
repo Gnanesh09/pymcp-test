@@ -24,6 +24,7 @@ from .services import (
     get_owned_agent,
     get_recommendations,
     remove_cart_item,
+    review_store_checkout,
     revoke_agent,
     search_products,
     update_agent,
@@ -141,7 +142,11 @@ class CartItemUpdate(BaseModel):
     quantity: int = Field(ge=1)
 
 
-class AgentCheckoutRequest(BaseModel):
+class CheckoutPaymentRequest(BaseModel):
+    expected_review: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class AgentCheckoutRequest(CheckoutPaymentRequest):
     agent_id: str
     confirmed: bool = False
 
@@ -386,10 +391,21 @@ async def clear_cart_route(user=Depends(get_current_user)):
 
 # ----------------------------- CHECKOUT -----------------------------
 
+@router.get("/checkout/review")
+async def checkout_review(agent_id: str | None = None, user=Depends(get_current_user)):
+    try:
+        return await review_store_checkout(user["clerk_user_id"], agent_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/checkout/agent-balance")
 async def agent_balance_checkout(body: AgentCheckoutRequest, user=Depends(get_current_user)):
     try:
-        return await checkout_with_agent_balance(user["clerk_user_id"], body.agent_id, body.confirmed)
+        return await checkout_with_agent_balance(
+            user["clerk_user_id"], body.agent_id, body.confirmed,
+            expected_review=body.expected_review,
+        )
     except (ValueError, HTTPException) as exc:
         if isinstance(exc, HTTPException):
             raise
@@ -397,9 +413,11 @@ async def agent_balance_checkout(body: AgentCheckoutRequest, user=Depends(get_cu
 
 
 @router.post("/checkout/razorpay")
-async def razorpay_checkout(user=Depends(get_current_user)):
+async def razorpay_checkout(body: CheckoutPaymentRequest | None = None, user=Depends(get_current_user)):
     try:
-        return {"success": True, **await create_direct_razorpay_order(user["clerk_user_id"])}
+        return {"success": True, **await create_direct_razorpay_order(
+            user["clerk_user_id"], expected_review=body.expected_review if body else None,
+        )}
     except (ValueError, HTTPException) as exc:
         if isinstance(exc, HTTPException):
             raise

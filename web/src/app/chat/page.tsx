@@ -6,11 +6,20 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useUmonApi } from "@/src/lib/api";
-import type { ChatCard, ChatTurn } from "@/src/lib/types";
+import type { ChatCard, ChatTurn, CheckoutReview } from "@/src/lib/types";
+
+import CheckoutPanel, { inr } from "./CheckoutPanel";
+import type { PaymentMethod } from "./CheckoutPanel";
 
 type Entry = ChatTurn & { cards?: ChatCard[] };
 
-const prompts = ["Suggest snacks under ₹200", "Show my cart", "Where are my orders?"];
+const prompts = ["Help me plan breakfast for ₹300", "Find snacks under ₹200", "Track my orders"];
+
+type RazorpayReceipt = {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+};
 
 function actionLabel(card: ChatCard) {
   switch (card.action) {
@@ -24,6 +33,7 @@ function actionLabel(card: ChatCard) {
 function StoreChat() {
   const api = useUmonApi();
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [review, setReview] = useState<CheckoutReview | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -33,7 +43,7 @@ function StoreChat() {
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
-  }, [entries, busy, error]);
+  }, [entries, busy, error, review]);
 
   async function send(message: string) {
     const content = message.trim();
@@ -50,6 +60,7 @@ function StoreChat() {
           .join("\n").slice(0, 1800),
       }));
       const reply = await api.chat(content, history);
+      if (reply.checkout) setReview(reply.checkout);
       setEntries((previous) => [...previous, {
         role: "assistant", content: reply.message, cards: reply.cards,
       }]);
@@ -69,7 +80,8 @@ function StoreChat() {
     setBusy(true);
     setError("");
     try {
-      const id = card.reference!;
+      const id = card.reference ?? "";
+      if (!id && card.action !== "clear") throw new Error("Ask me to find that item again.");
       const quantity = card.quantity ?? 1;
       switch (card.action) {
         case "add": await api.addToCart(id, quantity); break;
@@ -78,6 +90,7 @@ function StoreChat() {
         case "clear": await api.clearCart(); break;
         default: return;
       }
+      setReview(null);
       setCompleted((previous) => ({ ...previous, [key]: true }));
       setEntries((previous) => [...previous, {
         role: "assistant",
@@ -85,6 +98,97 @@ function StoreChat() {
       }]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The cart could not be updated.");
+    } finally {
+      requestInFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function refreshCheckout(agentId?: string) {
+    if (requestInFlight.current) return;
+    requestInFlight.current = true;
+    setError("");
+    setBusy(true);
+    try {
+      setReview(await api.reviewCheckout(agentId));
+    } catch (cause) {
+      setReview(null);
+      setError(cause instanceof Error ? cause.message : "Checkout review could not be loaded.");
+    } finally {
+      requestInFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  function paymentMessage(content: string, orderId?: string) {
+    setEntries((previous) => [...previous, {
+      role: "assistant", content,
+      cards: orderId ? [{
+        label: "Order receipt", reference: orderId, detail: orderId, href: "/orders",
+        action: null, quantity: null, description: null,
+      }] : undefined,
+    }]);
+  }
+
+  async function pay(method: PaymentMethod) {
+    if (requestInFlight.current || !review) return;
+    requestInFlight.current = true;
+    setBusy(true);
+    setError("");
+    const total = inr(review.cart.total_paise);
+    let paymentSubmitted = false;
+    try {
+      if (method === "agent") {
+        if (!review.agent_id || review.policy?.decision !== "ALLOW") return;
+        paymentSubmitted = true;
+        const result = await api.checkoutWithAgentBalance(review.agent_id, true, review.review_id);
+        setReview(null);
+        if (result.success && result.order?.id) {
+          paymentMessage(`You paid ${total} with agent balance. Your order is confirmed.`, result.order.id);
+        } else {
+          paymentMessage(result.policy?.reason || "The purchasing agent could not complete this order.");
+        }
+        return;
+      }
+
+      const Razorpay = window.Razorpay;
+      if (!Razorpay) throw new Error("Razorpay is still loading. Try again in a moment.");
+      const order = await api.createRazorpayCheckout(review.review_id);
+      const receipt = await new Promise<RazorpayReceipt | null>((resolve) => {
+        const checkout = new Razorpay({
+          key: order.key_id,
+          amount: order.amount_paise,
+          currency: order.currency,
+          name: "Umon Mart",
+          order_id: order.razorpay_order_id,
+          handler: (response: RazorpayReceipt) => resolve(response),
+          modal: { ondismiss: () => resolve(null) },
+          theme: { color: "#a21caf" },
+        });
+        checkout.open();
+      });
+
+      if (!receipt) {
+        paymentMessage("Razorpay was closed. Check your orders if you completed payment.");
+        setReview(null);
+        return;
+      }
+
+      paymentSubmitted = true;
+      setReview(null);
+      const result = await api.verifyRazorpayCheckout({
+        payment_id: order.payment_id,
+        ...receipt,
+      });
+      if (result.success && ["PAID", "CONFIRMED"].includes(result.status)) {
+        paymentMessage(`You paid ${total} with Razorpay. Your order is confirmed.`, result.order_id);
+      } else {
+        paymentMessage("Check your order for the latest payment and fulfillment status.", result.order_id);
+      }
+    } catch (cause) {
+      if (paymentSubmitted) setReview(null);
+      const message = cause instanceof Error ? cause.message : "Checkout failed.";
+      setError(paymentSubmitted ? `${message} Check your orders before retrying payment.` : message);
     } finally {
       requestInFlight.current = false;
       setBusy(false);
@@ -104,7 +208,7 @@ function StoreChat() {
             <Sparkles size={26} aria-hidden />
           </div>
           <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">What are you shopping for?</h1>
-          <p className="mt-3 text-sm text-gray-600">Find products, build your cart, or check on an order.</p>
+          <p className="mt-3 text-sm text-gray-600">Tell me what you need. I can find products, build your basket, and help you check out.</p>
           <div className="mt-7 flex flex-wrap justify-center gap-2">
             {prompts.map((prompt) => (
               <button key={prompt} type="button" onClick={() => void send(prompt)} disabled={busy}
@@ -129,6 +233,7 @@ function StoreChat() {
                   <div className="min-w-0 break-words">
                     <p className="text-sm font-semibold">{card.label}</p>
                     <p className="text-xs text-gray-600">{card.detail}</p>
+                    {card.description && <p className="mt-1 max-w-md text-sm text-gray-700">{card.description}</p>}
                   </div>
                   {card.action && (
                     <button type="button" disabled={busy || completed[key]} onClick={() => void apply(card, key)}
@@ -142,11 +247,21 @@ function StoreChat() {
             })}
           </article>
         ))}
+        {review && (
+          <CheckoutPanel review={review} busy={busy} onReview={(agentId) => void refreshCheckout(agentId)}
+            onPay={(method) => void pay(method)} />
+        )}
         {busy && <p role="status" className="text-sm text-gray-600">Working on it…</p>}
         {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
         <div ref={end} />
       </div>
       <form onSubmit={submit} className="sticky bottom-0 mt-auto bg-gray-50 pb-5 pt-3">
+        {entries.length > 0 && !review && (
+          <button type="button" disabled={busy} onClick={() => void refreshCheckout()}
+            className="mb-2 rounded-full border border-gray-200 bg-white px-3 py-1.5 text-xs font-semibold text-fuchsia-800 hover:bg-fuchsia-50 disabled:opacity-50">
+            Review checkout
+          </button>
+        )}
         <div className="flex items-center gap-2 rounded-2xl border border-gray-300 bg-white p-2 shadow-sm focus-within:border-fuchsia-500">
           <input aria-label="Message Umon AI" placeholder="Ask Umon AI…" maxLength={1800}
             value={draft} onChange={(event) => setDraft(event.target.value)}

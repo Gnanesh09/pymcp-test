@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import uuid
 from typing import Any
 
@@ -53,6 +54,7 @@ def _cart_payload(
         "owner_clerk_user_id",
         None,
     )
+    result.pop("agent_checkout_review", None)
 
     return result
 
@@ -1961,6 +1963,70 @@ async def _validate_current_cart(
     }
 
 
+def checkout_review_id(cart: dict[str, Any], validated: dict[str, Any]) -> str:
+    """Identify the reviewed cart version, items, quantities, and live prices."""
+    lines = sorted(
+        (item["product_id"], item["quantity"], item["unit_price_paise"], item["category"])
+        for item in validated["items"]
+    )
+    payload = [str(cart["_id"]), str(cart.get("updated_at")), validated["total_paise"], lines]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+def require_checkout_review(
+    expected_review: str | None, cart: dict[str, Any], validated: dict[str, Any]
+) -> None:
+    if expected_review is not None and expected_review != checkout_review_id(cart, validated):
+        raise ValueError("Your cart or prices changed. Review checkout again before paying.")
+
+
+async def review_store_checkout(owner: str, agent_id: str | None = None) -> dict[str, Any]:
+    db = get_db()
+    cart = await get_or_create_cart(owner)
+    if not cart.get("items"):
+        raise ValueError("Your cart is empty.")
+
+    validated = await _validate_current_cart(db, cart)
+    agents = await db.agents.find(
+        {"owner_clerk_user_id": owner, "status": "ACTIVE"}
+    ).sort("created_at", -1).to_list(length=50)
+    policy = None
+    if agent_id:
+        agent = await get_owned_agent(owner, agent_id)
+        if not agent:
+            raise ValueError("Purchasing agent not found.")
+        merchant = await db.merchants.find_one({"_id": settings.merchant_id})
+        if not merchant:
+            raise ValueError("Merchant is unavailable.")
+        decision = await evaluate_purchase(
+            agent=agent,
+            amount_paise=validated["total_paise"],
+            categories=validated["categories"],
+            merchant=merchant,
+            confirmed=True,  # Preview what a subsequent explicit confirmation would authorize.
+        )
+        allowed = decision["decision"] == "ALLOW"
+        policy = {
+            "decision": decision["decision"],
+            "code": decision.get("code"),
+            "reason": "This agent can cover the order. Confirm payment to continue."
+            if allowed else decision.get("reason"),
+        }
+
+    return {
+        "review_id": checkout_review_id(cart, validated),
+        "cart": validated,
+        "agents": [
+            {"id": agent["_id"], "name": agent["name"],
+             "balance_paise": agent.get("balance_available_paise", 0)}
+            for agent in agents
+        ],
+        "razorpay_available": bool(settings.razorpay_key_id and settings.razorpay_key_secret),
+        "agent_id": agent_id,
+        "policy": policy,
+    }
+
+
 # ============================================================
 # RAZORPAY — AGENT FUNDING
 # ============================================================
@@ -2420,6 +2486,8 @@ async def verify_agent_funding(
 
 async def create_direct_razorpay_order(
     owner_clerk_user_id: str,
+    *,
+    expected_review: str | None = None,
 ) -> dict[str, Any]:
     if (
         not settings.razorpay_key_id
@@ -2446,6 +2514,7 @@ async def create_direct_razorpay_order(
         db,
         cart,
     )
+    require_checkout_review(expected_review, cart, validated)
 
     total_paise = int(
         validated[
@@ -2517,6 +2586,8 @@ async def create_direct_razorpay_order(
                 total_paise,
             "currency":
                 "INR",
+            "cart_id": cart["_id"],
+            "cart_updated_at": cart.get("updated_at"),
             "items":
                 validated["items"],
             "created_at":
@@ -2918,16 +2989,16 @@ async def verify_direct_razorpay_order(
         },
     )
 
-    # Clear only the ACTIVE cart after successful order creation.
+    # A payment may complete after the shopper has edited their cart.
+    cart_filter = {
+        "owner_clerk_user_id": owner_clerk_user_id,
+        "merchant_id": settings.merchant_id,
+        "status": "ACTIVE",
+    }
+    if "cart_id" in order:
+        cart_filter.update({"_id": order["cart_id"], "updated_at": order.get("cart_updated_at")})
     await db.carts.update_one(
-        {
-            "owner_clerk_user_id":
-                owner_clerk_user_id,
-            "merchant_id":
-                settings.merchant_id,
-            "status":
-                "ACTIVE",
-        },
+        cart_filter,
         {
             "$set": {
                 "items":
@@ -2986,6 +3057,8 @@ async def checkout_with_agent_balance(
     owner_clerk_user_id: str,
     agent_id: str,
     confirmed: bool = False,
+    *,
+    expected_review: str | None = None,
 ) -> dict[str, Any]:
 
     db = get_db()
@@ -3016,6 +3089,7 @@ async def checkout_with_agent_balance(
         db,
         cart,
     )
+    require_checkout_review(expected_review, cart, validated)
 
     total_paise = int(
         validated["total_paise"]
@@ -3080,6 +3154,17 @@ async def checkout_with_agent_balance(
                     2,
                 ),
         }
+
+    if expected_review is not None:
+        # Claim this cart version before moving funds so two tabs cannot pay
+        # for the same review with agent balance.
+        claim = await db.carts.update_one(
+            {"_id": cart["_id"], "updated_at": cart.get("updated_at"),
+             "agent_checkout_review": {"$ne": expected_review}},
+            {"$set": {"agent_checkout_review": expected_review}},
+        )
+        if not claim.modified_count:
+            raise ValueError("This cart changed or its reviewed checkout was already submitted. Check your orders.")
 
     # 8. Reserve agent funds atomically.
     reservation_id = (
@@ -3220,6 +3305,7 @@ async def checkout_with_agent_balance(
                     cart["_id"],
                 "owner_clerk_user_id":
                     owner_clerk_user_id,
+                "updated_at": cart.get("updated_at"),
             },
             {
                 "$set": {

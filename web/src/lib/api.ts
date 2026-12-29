@@ -2,7 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import { useMemo } from "react";
-import type { ChatReply, ChatTurn } from "./types";
+import type { ChatReply, ChatTurn, CheckoutReview } from "./types";
 
 const baseUrl =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8001/api";
@@ -348,12 +348,16 @@ export function useUmonApi() {
       // Agent is chosen ONLY here.
       // ======================================================
 
-      checkoutWithAgentBalance: (agentId: string, confirmed = false) =>
+      reviewCheckout: (agentId?: string) =>
+        authRequest<CheckoutReview>(`/checkout/review${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`),
+
+      checkoutWithAgentBalance: (agentId: string, confirmed = false, expectedReview?: string) =>
         authRequest<any>("/checkout/agent-balance", {
           method: "POST",
           body: JSON.stringify({
             agent_id: agentId,
             confirmed,
+            expected_review: expectedReview,
           }),
         }),
 
@@ -361,9 +365,10 @@ export function useUmonApi() {
       // CHECKOUT — DIRECT RAZORPAY
       // ======================================================
 
-      createRazorpayCheckout: () =>
+      createRazorpayCheckout: (expectedReview?: string) =>
         authRequest<any>("/checkout/razorpay", {
           method: "POST",
+          body: expectedReview ? JSON.stringify({ expected_review: expectedReview }) : undefined,
         }),
 
       verifyRazorpayCheckout: (body: {
