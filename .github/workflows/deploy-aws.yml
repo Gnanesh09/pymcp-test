@@ -1,0 +1,140 @@
+name: Deploy Umon backend to AWS
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deploy network first, then backend after adding the NAT IP to Atlas
+        type: choice
+        options: [network, backend]
+        default: backend
+        required: true
+  push:
+    branches: [main, feature/umon-store-ai-chat]
+
+permissions: {}
+
+env:
+  AWS_REGION: ap-south-1
+  CDK_DISABLE_VERSION_CHECK: '1'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: infra/aws
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm test
+      - run: npm run synth -- --quiet
+
+  deploy:
+    needs: check
+    # The first push stages CI without starting AWS changes. Opt in after bootstrapping.
+    if: >-
+      github.ref == format('refs/heads/{0}', vars.AWS_DEPLOY_BRANCH || 'feature/umon-store-ai-chat') &&
+      (github.event_name == 'workflow_dispatch' ||
+        (vars.AWS_DEPLOY_ON_PUSH == 'true' &&
+          !contains(github.event.head_commit.message, '[skip umon deploy]')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: umon-aws-ap-south-1
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: infra/aws
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - name: Check deployment settings
+        shell: bash
+        env:
+          ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          EXPECTED_ACCOUNT: ${{ vars.AWS_PROJECT_ID }}
+          TARGET: ${{ inputs.target || vars.AWS_DEPLOY_TARGET }}
+        run: |
+          set -euo pipefail
+          : "${ROLE_ARN:?Set AWS_DEPLOY_ROLE_ARN from the GitHub OIDC stack output}"
+          : "${EXPECTED_ACCOUNT:?Set AWS_PROJECT_ID to your 12-digit AWS project ID}"
+          if [[ ! "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+            echo 'AWS_PROJECT_ID must be your 12-digit AWS project ID.' >&2
+            exit 1
+          fi
+          case "$TARGET" in
+            network|backend) ;;
+            *) echo 'Select network or backend, or set AWS_DEPLOY_TARGET for push deploys.' >&2; exit 1 ;;
+          esac
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_PROJECT_ID }}
+          role-session-name: umon-github-${{ github.run_id }}
+      - name: Deploy selected CDK stack
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target || vars.AWS_DEPLOY_TARGET }}
+          BACKEND_DOMAIN: ${{ vars.UMON_BACKEND_DOMAIN }}
+          FRONTEND_ORIGIN: ${{ vars.UMON_FRONTEND_ORIGIN }}
+          CERTIFICATE_ARN: ${{ vars.UMON_CERTIFICATE_ARN }}
+          RUNTIME_SECRET_ARN: ${{ vars.UMON_RUNTIME_SECRET_ARN }}
+          CLERK_ISSUER: ${{ vars.UMON_CLERK_ISSUER }}
+          CLERK_JWKS_URL: ${{ vars.UMON_CLERK_JWKS_URL }}
+          ADMIN_IDS: ${{ vars.UMON_ADMIN_CLERK_USER_IDS }}
+          MONGODB_DB: ${{ vars.UMON_MONGODB_DB }}
+          GROQ_MODEL: ${{ vars.UMON_GROQ_MODEL }}
+        run: |
+          set -euo pipefail
+          cdk=(npm exec -- cdk deploy --exclusively --require-approval never --outputs-file cdk.out/outputs.json)
+          case "$TARGET" in
+            network)
+              "${cdk[@]}" UmonNetwork
+              ;;
+            backend)
+              : "${BACKEND_DOMAIN:?Set UMON_BACKEND_DOMAIN}"
+              : "${FRONTEND_ORIGIN:?Set UMON_FRONTEND_ORIGIN}"
+              : "${CERTIFICATE_ARN:?Set UMON_CERTIFICATE_ARN}"
+              : "${RUNTIME_SECRET_ARN:?Set UMON_RUNTIME_SECRET_ARN}"
+              : "${CLERK_ISSUER:?Set UMON_CLERK_ISSUER}"
+              : "${CLERK_JWKS_URL:?Set UMON_CLERK_JWKS_URL}"
+              "${cdk[@]}" UmonBackend \
+                --parameters "BackendDomain=$BACKEND_DOMAIN" \
+                --parameters "FrontendOrigin=$FRONTEND_ORIGIN" \
+                --parameters "CertificateArn=$CERTIFICATE_ARN" \
+                --parameters "RuntimeSecretArn=$RUNTIME_SECRET_ARN" \
+                --parameters "ClerkIssuer=$CLERK_ISSUER" \
+                --parameters "ClerkJwksUrl=$CLERK_JWKS_URL" \
+                --parameters "AdminClerkUserIds=$ADMIN_IDS" \
+                --parameters "MongoDb=${MONGODB_DB:-umon}" \
+                --parameters "GroqModel=${GROQ_MODEL:-openai/gpt-oss-20b}"
+              ;;
+          esac
+      - name: Summarize stack outputs
+        shell: bash
+        run: |
+          {
+            printf '### CDK stack outputs\n\n```json\n'
+            cat cdk.out/outputs.json
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"

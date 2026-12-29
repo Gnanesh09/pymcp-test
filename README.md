@@ -650,6 +650,47 @@ cd backend
 uvicorn app.main:app --reload --port 8001
 ```
 
+## Deploy on AWS
+
+See the [AWS deployment runbook](infra/aws/README.md) for Amplify Gen 3 Hosting,
+the ECS backend, and Agent Toolkit setup for the `umon` profile.
+
+## In-store AI chat
+
+Run the existing backend from `backend` and the Next.js app from `web`. Add
+`GROQ_API_KEY` to the backend environment or its ignored `.env` file.
+`GROQ_MODEL` defaults to `openai/gpt-oss-20b`. If you override it, use a Groq
+model that supports strict JSON Schema structured outputs. The backend needs
+HTTPS access to `api.groq.com`. MongoDB and Clerk are required as usual.
+
+Keep the MCP server running alongside the API. The chat API defaults to
+`http://localhost:8002/mcp` and forwards the signed-in shopper's Clerk bearer
+token to that server. Set `STORE_MCP_URL` on the API backend to override the
+endpoint, using HTTPS for a remote deployment. The API and MCP processes
+must use the same Clerk tenant and MongoDB database. Run the MCP server from
+this branch so bundle additions and checkout reviews are available. Set
+`NEXT_PUBLIC_MCP_BASE_URL=http://localhost:8002` in the web app for the MCP
+connection page.
+
+Sign in and select **AI** in the store header, or open `/chat`. Try “Suggest
+snacks under ₹200,” “Add two of the first item,” or “Show my orders.” Chat uses
+MCP tools for the catalog, recommendations, shared cart, purchasing agents,
+and orders. Ask for a dish to find its ingredients. A clear instruction
+like “Add two of the first item” or “Add two of each” updates the cart in chat. Product cards also
+offer add buttons. **Review
+checkout** shows live prices, delivery, and agent policy checks in chat.
+Confirm payment there with agent balance or open Razorpay's payment dialog.
+Razorpay checkout needs the backend's existing Razorpay settings.
+
+Store chat can call all 28 MCP tools. Ask “Start a cart,” “Show my cart,”
+“What are my checkout options?”, “Can my Household agent pay?”, “Review
+checkout with my Household agent,” “Get details for order [ID],” or “Show
+order [ID].” Agent preflight and review are read-only. Use “Check out” to
+open the payment panel.
+
+Groq interprets the conversation and uses public catalog details to explain
+product suggestions. Enter payment information only in the Razorpay dialog.
+
 ## MCP server
 
 ```bash

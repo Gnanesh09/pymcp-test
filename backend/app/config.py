@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,7 @@ class Settings(BaseSettings):
     clerk_jwks_url: str
     clerk_issuer: str
     clerk_authorized_party: str | None = None
+    admin_clerk_user_ids: str = ""
 
     razorpay_key_id: str | None = None
     razorpay_key_secret: str | None = None
@@ -22,7 +24,11 @@ class Settings(BaseSettings):
     merchant_id: str = "umon-mart"
     merchant_name: str = "Umon Mart"
 
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-20b"
+
     mcp_public_url: str | None = None
+    store_mcp_url: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
