@@ -1,0 +1,8 @@
+{
+  "name": "umon",
+  "deploy": {
+    "install": "npm ci",
+    "build": "NEXT_ADAPTER_PATH=\"$PWD/scripts/amplify-adapter.mjs\" npm run build -- --webpack",
+    "output_directory": ".amplify"
+  }
+}

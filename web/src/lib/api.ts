@@ -2,6 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import { useMemo } from "react";
+import type { ChatCard, ChatReply, ChatTurn, CheckoutReview } from "./types";
 
 const baseUrl =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8001/api";
@@ -121,6 +122,31 @@ export function useUmonApi() {
 
   return useMemo(
     () => ({
+      chat: (message: string, history: ChatTurn[]) =>
+        authRequest<ChatReply>("/chat", {
+          method: "POST",
+          body: JSON.stringify({ message, history }),
+        }),
+
+      chatCartAction: (card: ChatCard) =>
+        authRequest<{ success: boolean }>("/chat/cart-action", {
+          method: "POST",
+          body: JSON.stringify({
+            action: card.action,
+            product_id: card.reference,
+            quantity: card.quantity ?? 1,
+          }),
+        }),
+
+      reviewChatCheckout: (agentId?: string) =>
+        authRequest<CheckoutReview>(`/chat/checkout/review${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`),
+
+      payChatWithAgent: (agentId: string, reviewId: string) =>
+        authRequest<{ success: boolean; order?: { id: string }; policy?: { reason?: string } }>(
+          "/chat/checkout/agent",
+          { method: "POST", body: JSON.stringify({ agent_id: agentId, review_id: reviewId }) },
+        ),
+
       // ======================================================
       // USER
       // ======================================================
@@ -341,12 +367,13 @@ export function useUmonApi() {
       // Agent is chosen ONLY here.
       // ======================================================
 
-      checkoutWithAgentBalance: (agentId: string, confirmed = false) =>
+      checkoutWithAgentBalance: (agentId: string, confirmed = false, expectedReview?: string) =>
         authRequest<any>("/checkout/agent-balance", {
           method: "POST",
           body: JSON.stringify({
             agent_id: agentId,
             confirmed,
+            expected_review: expectedReview,
           }),
         }),
 
@@ -354,9 +381,10 @@ export function useUmonApi() {
       // CHECKOUT — DIRECT RAZORPAY
       // ======================================================
 
-      createRazorpayCheckout: () =>
+      createRazorpayCheckout: (expectedReview?: string) =>
         authRequest<any>("/checkout/razorpay", {
           method: "POST",
+          body: expectedReview ? JSON.stringify({ expected_review: expectedReview }) : undefined,
         }),
 
       verifyRazorpayCheckout: (body: {
