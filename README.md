@@ -677,6 +677,12 @@ checkout** shows live prices, delivery, and agent policy checks in chat.
 Confirm payment there with agent balance or open Razorpay's payment dialog.
 Razorpay checkout needs the backend's existing Razorpay settings.
 
+Store chat can call all 28 MCP tools. Ask “Start a cart,” “Show my cart,”
+“What are my checkout options?”, “Can my Household agent pay?”, “Review
+checkout with my Household agent,” “Get details for order [ID],” or “Show
+order [ID].” Agent preflight and review are read-only. Use “Check out” to
+open the payment panel.
+
 Groq interprets the conversation and uses public catalog details to explain
 product suggestions. Enter payment information only in the Razorpay dialog.
 

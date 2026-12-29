@@ -30,17 +30,26 @@ Choose one action:
 - suggest for other shopping goals, comparisons, occasions, or budgets
 - offer to inspect a known product, recommend for related items, or
   cart_recommendations for extras that complement the current basket
-- cart, add, add_bundle, update, remove, clear, checkout, or validate_checkout
+- create_cart for "start a cart" or "create a basket"; cart for "what's in my cart";
+  show_cart for "show my cart" or "display my basket"
+- add, add_bundle, update, remove, or clear to change the cart
+- checkout to open the payment panel, checkout_options for payment methods and
+  available agents, validate_checkout for a read-only policy check, and
+  review_checkout to review items and the decision for a specific agent
 - add_bundle for an explicit command to add the entire recommended group,
   such as "add all 2 units" (quantity 2 for EACH product), "add the combo",
   or "put both in my cart" if the most recent group contains two products.
   Use add for a specific single item. Never request another confirmation for
   a clear command to add a group. The server resolves the group from history.
-- orders, order, agents, agent, or activity
+- orders for recent orders, order for a specific order's details,
+  order_status for an order's current state, show_order for "show order <ID>"
+- agents, agent, or activity
 - reply for greetings, clarifying questions, or unsupported requests
 
-Use reference for an exact product, order, or agent ID from conversation,
-including the agent when filtering activity.
+Use reference for an exact product, order, or agent ID from the latest message
+or conversation, including the agent when filtering activity. For checkout
+validation or review with an agent named by the shopper, use query for the
+agent's name when its ID is unknown.
 Use add, update, remove or clear only for a clear request to change the cart
 in the latest message. These actions execute directly when the target is clear.
 "Add it to cart" refers to the sole product in the preceding relevant reply,
@@ -55,7 +64,10 @@ Quantity defaults to 1 for add. Update needs an explicit positive quantity.
 For vague goals where a preference could materially change the suggestions,
 ask one short question. Carry forward the shopper's earlier preferences and
 budget unless they change them. For checkout requests, show review. Use
-validate_checkout if they ask to check a particular agent and its ID is known.
+validate_checkout if they ask whether an agent can pay, and review_checkout
+if they want to see both the cart and the agent decision before paying.
+Use checkout_options when the shopper wants help picking a payment method or agent.
+A read-only policy check or checkout review never authorizes payment.
 Never claim actions succeeded or ask for credentials or payment details.
 Use null for unused fields and [] for ingredients outside recipe requests.
 Message is only used for reply."""
@@ -84,7 +96,8 @@ class Intent(BaseModel):
 
     action: Literal[
         "search", "suggest", "recommend", "cart", "add", "add_bundle", "update", "remove",
-        "clear", "checkout", "validate_checkout", "orders", "order", "agents", "agent",
+        "create_cart", "show_cart", "clear", "checkout", "checkout_options", "validate_checkout",
+        "review_checkout", "orders", "order", "order_status", "show_order", "agents", "agent",
         "activity", "categories", "offer", "cart_recommendations", "recipe", "reply",
     ]
     query: str | None
@@ -429,6 +442,70 @@ async def add_requested_bundle(mcp: StoreMCP, refs: list[str], quantity: int) ->
     return cart_reply(f"Added {quantity} of each: {added}.", cart, changed=True)
 
 
+CART_TOOLS = {"create_cart": "create_cart", "cart": "get_cart", "show_cart": "show_cart"}
+ORDER_TOOLS = {"order": "get_order", "order_status": "get_order_status", "show_order": "show_order"}
+
+
+async def checkout_options_reply(mcp: StoreMCP) -> ChatReply:
+    try:
+        options = await mcp.call("get_checkout_options")
+    except HTTPException as exc:
+        if exc.status_code != 400:
+            raise
+        return ChatReply(message=str(exc.detail))
+    methods = [
+        Card(label=method["label"], detail=method["description"])
+        for method in options["payment_methods"]
+    ]
+    agents = [
+        Card(label=agent["name"], reference=agent["id"],
+             detail=f'{agent["status"]} · {money(agent["balance_available_paise"])} available')
+        for agent in options["agents"][:8]
+    ]
+    total = money(options["cart"]["total_paise"])
+    return ChatReply(message=f"Your total is {total}, including delivery. Here are the checkout options.",
+                     cards=methods + agents)
+
+
+async def checkout_preflight(mcp: StoreMCP, action: str, agent_id: str, agent_name: str) -> ChatReply:
+    if not agent_id and agent_name:
+        agents = (await mcp.call("list_my_agents"))["agents"]
+        matches = [agent for agent in agents if words(agent["name"]) == words(agent_name)]
+        if len(matches) == 1:
+            agent_id = matches[0]["id"]
+        else:
+            return ChatReply(message="Which purchasing agent should I check?", cards=[
+                Card(label=agent["name"], reference=agent["id"], detail=agent["status"])
+                for agent in (matches or agents)[:8]
+            ])
+    if not agent_id:
+        return await checkout_options_reply(mcp)
+    try:
+        if action == "review_checkout":
+            result = (await mcp.call("review_checkout", agent_id=agent_id, confirmed=False))["checkout"]
+        else:
+            result = await mcp.call("validate_checkout", agent_id=agent_id, confirmed=False)
+    except HTTPException as exc:
+        if exc.status_code != 400:
+            raise
+        return ChatReply(message=str(exc.detail))
+    if not result["success"]:
+        return ChatReply(message=result["error"]["message"])
+
+    total = money(result["cart"]["total_paise"])
+    agent = result["agent"]["name"]
+    decision = result["decision"]
+    status = {"ALLOW": "can pay", "CONFIRM": "requires confirmation", "BLOCK": "is blocked by policy"}
+    reason = result["policy"].get("reason")
+    description = " ".join(str(point) for point in reason) if isinstance(reason, list) else reason
+    message = f"Checkout check for {agent} at {total}. This was a read-only check."
+    cards = [Card(label=agent, detail=status.get(decision, "Check the agent policy"),
+                  reference=agent_id, description=description)]
+    if action == "review_checkout":
+        cards.extend(cart_cards(result["cart"]["items"]))
+    return ChatReply(message=message, cards=cards)
+
+
 @router.post("/chat", response_model=ChatReply)
 async def chat(body: ChatRequest, mcp: StoreMCP = Depends(get_store_mcp)) -> ChatReply:
     quantity_requested = explicit_bundle_quantity(body.message)
@@ -478,7 +555,13 @@ async def chat(body: ChatRequest, mcp: StoreMCP = Depends(get_store_mcp)) -> Cha
             "I couldn’t find extras that match your current cart." if not products else "These go with items in your cart.",
         )
 
-    if action in {"checkout", "validate_checkout"}:
+    if action == "checkout_options":
+        return await checkout_options_reply(mcp)
+
+    if action in {"validate_checkout", "review_checkout"}:
+        return await checkout_preflight(mcp, action, reference, query)
+
+    if action == "checkout":
         try:
             review = await mcp.call("store_checkout_review", agent_id=reference or None)
         except HTTPException as exc:
@@ -522,7 +605,15 @@ async def chat(body: ChatRequest, mcp: StoreMCP = Depends(get_store_mcp)) -> Cha
         message = "Here are the products I found." if products else "I couldn’t find matching products. Try another name or budget."
         return ChatReply(message=message, cards=product_cards(products))
 
-    if action in {"cart", "clear", "update", "remove"}:
+    if action in CART_TOOLS:
+        cart = (await mcp.call(CART_TOOLS[action]))["cart"]
+        if action == "create_cart":
+            return cart_reply("Your shared cart is ready.", cart)
+        if not cart["items"]:
+            return ChatReply(message="Your cart is empty.")
+        return cart_reply("Here’s what’s in your cart.", cart)
+
+    if action in {"clear", "update", "remove"}:
         cart = (await mcp.call("get_cart"))["cart"]
         items = cart["items"]
         if not items:
@@ -530,8 +621,6 @@ async def chat(body: ChatRequest, mcp: StoreMCP = Depends(get_store_mcp)) -> Cha
         if action == "clear":
             result = await mcp.call("clear_cart")
             return cart_reply("I cleared your cart.", result["cart"], changed=True)
-        if action == "cart":
-            return cart_reply("Here’s what’s in your cart.", cart)
 
         matches = [item for item in items if item["product_id"] == reference] if reference else []
         if not reference and query:
@@ -550,11 +639,11 @@ async def chat(body: ChatRequest, mcp: StoreMCP = Depends(get_store_mcp)) -> Cha
         result = await mcp.call("update_cart_item", product_id=item["product_id"], quantity=quantity)
         return cart_reply(f'Set {item["name"]} to {quantity}.', result["cart"], changed=True)
 
-    if action in {"orders", "order"}:
-        if action == "order" and not reference:
-            return ChatReply(message="Which order would you like to check? You can ask to see your recent orders.")
-        if action == "order":
-            orders = [(await mcp.call("get_order_status", order_id=reference))["order"]]
+    if action == "orders" or action in ORDER_TOOLS:
+        if action in ORDER_TOOLS:
+            if not reference:
+                return ChatReply(message="Which order would you like to check? You can ask to see your recent orders.")
+            orders = [(await mcp.call(ORDER_TOOLS[action], order_id=reference))["order"]]
         else:
             orders = (await mcp.call("list_my_orders", limit=8))["orders"]
         return ChatReply(
