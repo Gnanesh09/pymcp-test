@@ -56,6 +56,7 @@ from .models import public_agent, public_product
 from .policies import evaluate_purchase
 from .security import get_current_claims
 from .services import (
+    add_cart_items as service_add_cart_items,
     add_to_cart as service_add_to_cart,
     agent_stats,
     audit,
@@ -65,6 +66,7 @@ from .services import (
     get_owned_agent,
     get_recommendations as service_get_recommendations,
     remove_cart_item as service_remove_cart_item,
+    review_store_checkout as service_review_store_checkout,
     search_products as service_search_products,
     update_cart_item as service_update_cart_item,
 )
@@ -812,6 +814,23 @@ async def add_to_cart(
 
 
 @mcp.tool()
+async def add_cart_items(
+    product_ids: list[str] = Field(min_length=1, max_length=20),
+    quantity: int = Field(default=1, ge=1, le=100),
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Add the same quantity of each selected product in one shared-cart update."""
+    if ctx is None:
+        raise RuntimeError("MCP context is required.")
+    user_id = await _user(ctx)
+    try:
+        cart = await service_add_cart_items(user_id, dict.fromkeys(product_ids, quantity))
+    except ValueError as exc:
+        return _error("CART_UPDATE_FAILED", str(exc))
+    return {"success": True, "cart": cart}
+
+
+@mcp.tool()
 async def update_cart_item(
     product_id: str,
     quantity: int = Field(
@@ -1066,6 +1085,17 @@ async def get_checkout_options(
 
 
 @mcp.tool()
+async def store_checkout_review(ctx: Context, agent_id: str | None = None) -> dict[str, Any]:
+    """Read current prices and checkout options, and return a review ID for safe payment."""
+    user_id = await _user(ctx)
+    try:
+        review = await service_review_store_checkout(user_id, agent_id)
+    except ValueError as exc:
+        return _error("CHECKOUT_REVIEW_FAILED", str(exc))
+    return {"success": True, **review}
+
+
+@mcp.tool()
 async def validate_checkout(
     agent_id: str,
     confirmed: bool = False,
@@ -1152,6 +1182,7 @@ async def checkout(
     agent_id: str,
     confirmed: bool = False,
     ctx: Context | None = None,
+    expected_review: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$"),
 ) -> dict[str, Any]:
     """
     Execute the current shared cart using the selected agent balance.
@@ -1170,6 +1201,7 @@ async def checkout(
             user_id,
             agent_id,
             bool(confirmed),
+            expected_review=expected_review,
         )
     except Exception as exc:
         await audit(
@@ -1236,7 +1268,7 @@ async def get_order_status(
 
     return {
         "success": True,
-        "order": _safe_json(order),
+        "order": {"id": order_id, **_safe_json(order)},
     }
 
 
@@ -1276,7 +1308,7 @@ async def list_my_orders(
         "success": True,
         "count": len(docs),
         "orders": [
-            _safe_json(order)
+            {"id": order["_id"], **_safe_json(order)}
             for order in docs
         ],
     }
@@ -1456,6 +1488,7 @@ async def shopping_assist(
         "title": "Smart recommendations",
         "intent": intent,
         "budget_paise": round(budget * 100) if budget is not None else None,
+        "candidates": result.get("candidate_products", []),
         "suggestions": result.get("suggestion_items", []),
         "recommendations": result.get("suggestion_items", []),
         "cross_sell": result.get("recommendations", []),

@@ -2,7 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import { useMemo } from "react";
-import type { ChatReply, ChatTurn, CheckoutReview } from "./types";
+import type { ChatCard, ChatReply, ChatTurn, CheckoutReview } from "./types";
 
 const baseUrl =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8001/api";
@@ -127,6 +127,25 @@ export function useUmonApi() {
           method: "POST",
           body: JSON.stringify({ message, history }),
         }),
+
+      chatCartAction: (card: ChatCard) =>
+        authRequest<{ success: boolean }>("/chat/cart-action", {
+          method: "POST",
+          body: JSON.stringify({
+            action: card.action,
+            product_id: card.reference,
+            quantity: card.quantity ?? 1,
+          }),
+        }),
+
+      reviewChatCheckout: (agentId?: string) =>
+        authRequest<CheckoutReview>(`/chat/checkout/review${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`),
+
+      payChatWithAgent: (agentId: string, reviewId: string) =>
+        authRequest<{ success: boolean; order?: { id: string }; policy?: { reason?: string } }>(
+          "/chat/checkout/agent",
+          { method: "POST", body: JSON.stringify({ agent_id: agentId, review_id: reviewId }) },
+        ),
 
       // ======================================================
       // USER
@@ -347,9 +366,6 @@ export function useUmonApi() {
       //
       // Agent is chosen ONLY here.
       // ======================================================
-
-      reviewCheckout: (agentId?: string) =>
-        authRequest<CheckoutReview>(`/checkout/review${agentId ? `?agent_id=${encodeURIComponent(agentId)}` : ""}`),
 
       checkoutWithAgentBalance: (agentId: string, confirmed = false, expectedReview?: string) =>
         authRequest<any>("/checkout/agent-balance", {

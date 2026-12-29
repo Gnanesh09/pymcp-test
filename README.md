@@ -658,10 +658,19 @@ Run the existing backend from `backend` and the Next.js app from `web`. Add
 model that supports strict JSON Schema structured outputs. The backend needs
 HTTPS access to `api.groq.com`. MongoDB and Clerk are required as usual.
 
+Keep the MCP server running alongside the API. The chat API defaults to
+`http://localhost:8002/mcp` and forwards the signed-in shopper's Clerk bearer
+token to that server. Set `STORE_MCP_URL` on the API backend to override the
+endpoint, using HTTPS for a remote deployment. The API and MCP processes
+must use the same Clerk tenant and MongoDB database. Run the MCP server from
+this branch so bundle additions and checkout reviews are available. Set
+`NEXT_PUBLIC_MCP_BASE_URL=http://localhost:8002` in the web app for the MCP
+connection page.
+
 Sign in and select **AI** in the store header, or open `/chat`. Try “Suggest
 snacks under ₹200,” “Add two of the first item,” or “Show my orders.” Chat uses
-the same catalog, recommendations, cart, purchasing agents, and orders as the
-store and MCP. Ask for a dish to find its ingredients. A clear instruction
+MCP tools for the catalog, recommendations, shared cart, purchasing agents,
+and orders. Ask for a dish to find its ingredients. A clear instruction
 like “Add two of the first item” or “Add two of each” updates the cart in chat. Product cards also
 offer add buttons. **Review
 checkout** shows live prices, delivery, and agent policy checks in chat.

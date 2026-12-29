@@ -82,16 +82,8 @@ function StoreChat() {
     setBusy(true);
     setError("");
     try {
-      const id = card.reference ?? "";
-      if (!id && card.action !== "clear") throw new Error("Ask me to find that item again.");
-      const quantity = card.quantity ?? 1;
-      switch (card.action) {
-        case "add": await api.addToCart(id, quantity); break;
-        case "update": await api.updateCartItem(id, quantity); break;
-        case "remove": await api.removeCartItem(id); break;
-        case "clear": await api.clearCart(); break;
-        default: return;
-      }
+      if (!card.action) return;
+      await api.chatCartAction(card);
       setReview(null);
       setCompleted((previous) => ({ ...previous, [key]: true }));
       setEntries((previous) => [...previous, {
@@ -113,7 +105,7 @@ function StoreChat() {
     setError("");
     setBusy(true);
     try {
-      setReview(await api.reviewCheckout(agentId));
+      setReview(await api.reviewChatCheckout(agentId));
     } catch (cause) {
       setReview(null);
       setError(cause instanceof Error ? cause.message : "Checkout review could not be loaded.");
@@ -144,7 +136,7 @@ function StoreChat() {
       if (method === "agent") {
         if (!review.agent_id || review.policy?.decision !== "ALLOW") return;
         paymentSubmitted = true;
-        const result = await api.checkoutWithAgentBalance(review.agent_id, true, review.review_id);
+        const result = await api.payChatWithAgent(review.agent_id, review.review_id);
         setReview(null);
         if (result.success && result.order?.id) {
           paymentMessage(`You paid ${total} with agent balance. Your order is confirmed.`, result.order.id);

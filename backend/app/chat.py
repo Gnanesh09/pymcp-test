@@ -1,4 +1,4 @@
-"""Clerk-authenticated storefront chat over the existing commerce services."""
+"""Clerk-authenticated storefront chat using the Umon MCP tools."""
 
 import asyncio
 import json
@@ -9,13 +9,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import routes
 from .config import settings
-from .db import get_db
-from .langgraph_agent import run_shopping_assistant
-from .models import public_product
-from .security import get_current_user
-from .services import add_cart_items, get_cart, get_recommendations, review_store_checkout, search_products
+from .store_mcp import StoreMCP, get_store_mcp
 
 router = APIRouter()
 
@@ -280,11 +275,11 @@ def includes_phrase(value: str, phrase: str) -> bool:
     return bool(normalized and f" {normalized} " in f" {words(value)} ")
 
 
-async def match_ingredient(ingredient: Ingredient) -> list[dict]:
+async def match_ingredient(mcp: StoreMCP, ingredient: Ingredient) -> list[dict]:
     phrases = [phrase[:80] for phrase in [ingredient.name, *ingredient.aliases[:4]] if words(phrase)]
     if not phrases:
         return []
-    products = await search_products(" ".join(phrases), None, None, 30)
+    products = (await mcp.call("search_offers", query=" ".join(phrases), limit=20))["products"]
     # The catalog's general search matches individual tokens. An ingredient
     # needs a match for its name or a complete alias before it can be suggested.
     def rank(product: dict) -> int:
@@ -298,11 +293,11 @@ async def match_ingredient(ingredient: Ingredient) -> list[dict]:
     return sorted(matches, key=lambda product: (-rank(product), product["price_paise"]))
 
 
-async def recipe_reply(dish: str, ingredients: list[Ingredient], budget: int | None) -> ChatReply:
+async def recipe_reply(mcp: StoreMCP, dish: str, ingredients: list[Ingredient], budget: int | None) -> ChatReply:
     essentials = [ingredient for ingredient in ingredients if words(ingredient.name)][:6]
     if not essentials:
         return ChatReply(message=f"What ingredients are you looking for to make {dish}?")
-    results = await asyncio.gather(*(match_ingredient(ingredient) for ingredient in essentials))
+    results = await asyncio.gather(*(match_ingredient(mcp, ingredient) for ingredient in essentials))
     remaining = budget
     cards = []
     used = set()
@@ -352,14 +347,11 @@ def cart_reply(message: str, cart: dict, *, changed: bool = False) -> ChatReply:
     return ChatReply(message=message + total, cards=cards, cart_changed=changed)
 
 
-async def add_requested_product(query: str, reference: str, quantity: int, user: dict) -> ChatReply:
+async def add_requested_product(mcp: StoreMCP, query: str, reference: str, quantity: int) -> ChatReply:
     if reference:
-        match = await get_db().products.find_one({
-            "_id": reference, "merchant_id": settings.merchant_id, "active": True,
-        })
-        products = [public_product(match)] if match else []
+        products = [(await mcp.call("get_offer", product_id=reference))["offer"]]
     elif query:
-        products = await search_products(query, None, None, 12)
+        products = (await mcp.call("search_offers", query=query, limit=12))["products"]
         exact = [item for item in products if words(item["name"]) == words(query)]
         products = exact or [item for item in products if includes_phrase(item["name"], query)]
     else:
@@ -371,7 +363,7 @@ async def add_requested_product(query: str, reference: str, quantity: int, user:
             cards=product_cards(products[:8], quantity),
         )
     product = products[0]
-    result = await routes.add_cart(routes.CartItemCreate(product_id=product["id"], quantity=quantity), user)
+    result = await mcp.call("add_to_cart", product_id=product["id"], quantity=quantity)
     return cart_reply(f'Added {quantity} × {product["name"]}.', result["cart"], changed=True)
 
 
@@ -420,15 +412,17 @@ def prior_bundle(body: ChatRequest) -> tuple[list[str], int] | None:
     return None
 
 
-async def add_requested_bundle(refs: list[str], quantity: int, owner: str) -> ChatReply:
+async def add_requested_bundle(mcp: StoreMCP, refs: list[str], quantity: int) -> ChatReply:
     if not refs:
         return ChatReply(message="Which products should I add? Ask me for a combo or name the items.")
     if not 1 <= quantity <= 100:
         return ChatReply(message="How many of each? Enter a quantity from 1 to 100.")
     try:
-        cart = await add_cart_items(owner, dict.fromkeys(refs, quantity))
-    except ValueError as exc:
-        return ChatReply(message=f"I couldn’t add the combo. {exc}")
+        cart = (await mcp.call("add_cart_items", product_ids=refs, quantity=quantity))["cart"]
+    except HTTPException as exc:
+        if exc.status_code != 400:
+            raise
+        return ChatReply(message=f"I couldn’t add the combo. {exc.detail}")
 
     labels = {item["product_id"]: item["name"] for item in cart["items"]}
     added = ", ".join(labels[ref] for ref in refs)
@@ -436,19 +430,18 @@ async def add_requested_bundle(refs: list[str], quantity: int, owner: str) -> Ch
 
 
 @router.post("/chat", response_model=ChatReply)
-async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
-    owner = user["clerk_user_id"]
+async def chat(body: ChatRequest, mcp: StoreMCP = Depends(get_store_mcp)) -> ChatReply:
     quantity_requested = explicit_bundle_quantity(body.message)
     if quantity_requested is not None:
-        return await add_requested_bundle(latest_product_group(body.history), quantity_requested, owner)
+        return await add_requested_bundle(mcp, latest_product_group(body.history), quantity_requested)
 
     follow_up = FOLLOW_UP.fullmatch(words(body.message))
     if follow_up:
         pending = prior_bundle(body)
         if pending:
-            return await add_requested_bundle(*pending, owner)
+            return await add_requested_bundle(mcp, *pending)
         if words(body.message) == "add them":
-            return await add_requested_bundle(latest_product_group(body.history), 1, owner)
+            return await add_requested_bundle(mcp, latest_product_group(body.history), 1)
         return ChatReply(message="What would you like me to do next? You can say “add the combo” to add the suggested items.")
 
     intent = await classify(body)
@@ -460,57 +453,50 @@ async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
     budget = round(price * 100) if price is not None and 0 <= price <= 1_000_000 else None
 
     if action in {"add", "update"} and (
-        not 1 <= quantity <= 100 or (action == "update" and intent.quantity is None)
+        not 1 <= quantity <= 50 or (action == "update" and intent.quantity is None)
     ):
-        return ChatReply(message="What quantity would you like? Enter a number from 1 to 100.")
+        return ChatReply(message="What quantity would you like? Enter a number from 1 to 50.")
 
     if action == "recipe":
-        return await recipe_reply(query or "your dish", intent.ingredients, budget)
+        return await recipe_reply(mcp, query or "your dish", intent.ingredients, budget)
 
     if action == "add_bundle":
-        return await add_requested_bundle(latest_product_group(body.history), quantity, owner)
+        return await add_requested_bundle(mcp, latest_product_group(body.history), quantity)
 
     if action == "add":
-        return await add_requested_product(query, reference, quantity, user)
+        return await add_requested_product(mcp, query, reference, quantity)
 
     if action == "categories":
-        categories = await get_db().products.distinct(
-            "category", {"merchant_id": settings.merchant_id, "active": True}
-        )
+        categories = (await mcp.call("list_categories"))["categories"]
         return ChatReply(message="Available categories: " + ", ".join(sorted(categories)) + "."
                          if categories else "The store has no active categories right now.")
 
     if action == "cart_recommendations":
-        cart = await get_cart(owner)
-        existing = {item["product_id"] for item in cart["items"]}
-        products = {}
-        for item in cart["items"][:12]:
-            for recommendation in await get_recommendations(item["product_id"]):
-                if recommendation["id"] not in existing:
-                    products[recommendation["id"]] = recommendation
+        products = (await mcp.call("get_cart_recommendations", limit=10))["recommendations"]
         return await present_suggestions(
-            query or body.message, list(products.values())[:10], budget,
+            query or body.message, products, budget,
             "I couldn’t find extras that match your current cart." if not products else "These go with items in your cart.",
         )
 
     if action in {"checkout", "validate_checkout"}:
         try:
-            review = await review_store_checkout(owner, reference or None)
-        except ValueError as exc:
-            return ChatReply(message=str(exc))
+            review = await mcp.call("store_checkout_review", agent_id=reference or None)
+        except HTTPException as exc:
+            if exc.status_code != 400:
+                raise
+            return ChatReply(message=str(exc.detail))
         total = money(review["cart"]["total_paise"])
         return ChatReply(message=f"Your total is {total}, including delivery. Review your items and choose how to pay.",
                          checkout=CheckoutReview.model_validate(review))
 
     if action in {"search", "suggest", "recommend", "offer"}:
         if action == "suggest":
-            plan = await run_shopping_assistant(
-                user_id=owner, intent=query or body.message, budget_paise=budget,
-            )
-            cart_ids = plan.get("cart_product_ids", set())
+            plan = await mcp.call("shopping_assist", intent=query or body.message,
+                                  budget=budget / 100 if budget is not None else None)
+            cart_ids = {item["product_id"] for item in plan.get("cart", {}).get("items", [])}
             candidates = {
                 product["id"]: product
-                for group in ("suggestion_items", "candidate_products", "recommendations")
+                for group in ("suggestions", "candidates", "cross_sell")
                 for product in plan.get(group, [])
                 if product["id"] not in cart_ids
             }
@@ -522,29 +508,27 @@ async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
         if action == "recommend":
             if not reference:
                 return ChatReply(message="Which product would you like recommendations for?")
-            products = await get_recommendations(reference)
+            products = (await mcp.call("get_recommendations", product_id=reference))["recommendations"]
             return await present_suggestions(query or body.message, products, budget,
                                              "Here are related products." if products else "I couldn’t find related products.")
         elif action == "offer" and reference:
             # A model-supplied ID is only a hint. Resolve it against the live catalog.
-            match = await get_db().products.find_one({
-                "_id": reference, "merchant_id": settings.merchant_id, "active": True,
-            })
-            products = [public_product(match)] if match and (budget is None or match["price_paise"] <= budget) else []
-            if not products and query:
-                products = await search_products(query, None, budget, 8)
+            product = (await mcp.call("get_offer", product_id=reference))["offer"]
+            products = [product] if budget is None or product["price_paise"] <= budget else []
         else:
-            products = await search_products(query, None, budget, 8)
+            products = (await mcp.call("search_offers", query=query,
+                                       max_price=budget / 100 if budget is not None else None,
+                                       limit=8))["products"]
         message = "Here are the products I found." if products else "I couldn’t find matching products. Try another name or budget."
         return ChatReply(message=message, cards=product_cards(products))
 
     if action in {"cart", "clear", "update", "remove"}:
-        cart = await get_cart(owner)
+        cart = (await mcp.call("get_cart"))["cart"]
         items = cart["items"]
         if not items:
             return ChatReply(message="Your cart is empty.")
         if action == "clear":
-            result = await routes.clear_cart_route(user)
+            result = await mcp.call("clear_cart")
             return cart_reply("I cleared your cart.", result["cart"], changed=True)
         if action == "cart":
             return cart_reply("Here’s what’s in your cart.", cart)
@@ -561,18 +545,18 @@ async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
 
         item = matches[0]
         if action == "remove":
-            result = await routes.remove_cart(item["product_id"], user)
+            result = await mcp.call("remove_from_cart", product_id=item["product_id"])
             return cart_reply(f'Removed {item["name"]}.', result["cart"], changed=True)
-        result = await routes.update_cart(item["product_id"], routes.CartItemUpdate(quantity=quantity), user)
+        result = await mcp.call("update_cart_item", product_id=item["product_id"], quantity=quantity)
         return cart_reply(f'Set {item["name"]} to {quantity}.', result["cart"], changed=True)
 
     if action in {"orders", "order"}:
         if action == "order" and not reference:
             return ChatReply(message="Which order would you like to check? You can ask to see your recent orders.")
         if action == "order":
-            orders = [(await routes.order_detail(reference, user))["order"]]
+            orders = [(await mcp.call("get_order_status", order_id=reference))["order"]]
         else:
-            orders = (await routes.list_orders(user))["orders"][:8]
+            orders = (await mcp.call("list_my_orders", limit=8))["orders"]
         return ChatReply(
             message="Here are your orders." if orders else "You don’t have any orders yet.",
             cards=[
@@ -585,16 +569,23 @@ async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
         )
 
     if action in {"agents", "agent"}:
-        agents = ([(await routes.get_agent(reference, user))["agent"]] if action == "agent" and reference
-                  else (await routes.list_agents(user))["agents"][:8])
+        agent_details = action == "agent" and bool(reference)
+        agents = ([(await mcp.call("get_my_agent", agent_id=reference))["agent"]] if agent_details
+                  else (await mcp.call("list_my_agents"))["agents"][:8])
         cards = []
         for agent in agents:
             detail = f'{agent["status"]} · {money(agent["balance_available_paise"])} available'
-            if action == "agent" and reference:
-                spending = await routes.agent_balance(agent["id"], user)
-                detail += f' · {money(spending["spent_today_paise"])} spent today'
-                detail += f' · {money(spending["spent_this_month_paise"])} this month'
             policy = agent["policy"]
+            if agent_details:
+                stats, policy_result = await asyncio.gather(
+                    mcp.call("get_agent_spending", agent_id=agent["id"]),
+                    mcp.call("get_agent_policy", agent_id=agent["id"]),
+                )
+                spend = stats["spending"]
+                detail += f' · {money(spend["today_paise"])} spent today'
+                detail += f' · {money(spend["this_month_paise"])} this month'
+                detail += f' · {money(stats["funding"]["lifetime_funded_paise"])} funded'
+                policy = policy_result["policy"]
             limits = [
                 f'{money(policy["max_transaction_paise"])} per purchase' if "max_transaction_paise" in policy else "",
                 f'{money(policy["daily_limit_paise"])} daily' if "daily_limit_paise" in policy else "",
@@ -608,12 +599,43 @@ async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
                          cards=cards or [Card(label="Manage agents", detail="Create a purchasing agent", href="/agents")])
 
     if action == "activity":
-        if reference:
-            await routes.get_agent(reference, user)
-        events = (await routes.audit_events(agent_id=reference or None, user=user))["events"][:8]
+        events = (await mcp.call("get_my_activity", agent_id=reference or None, limit=8))["events"]
         return ChatReply(message="Your recent store activity." if events else "There’s no activity to show yet.", cards=[
             *(Card(label=event["action"].replace("_", " ").title(), detail=event["result"]) for event in events),
             Card(label="View activity", detail="Open the full activity log", href="/activity"),
         ])
 
     return ChatReply(message=(intent.message or "How can I help you shop?")[:1200])
+
+
+class CartAction(BaseModel):
+    action: Literal["add", "update", "remove", "clear"]
+    product_id: str | None = Field(default=None, min_length=1, max_length=140)
+    quantity: int = Field(default=1, ge=1, le=50)
+
+
+class AgentPayment(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=140)
+    review_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+@router.post("/chat/cart-action")
+async def chat_cart_action(body: CartAction, mcp: StoreMCP = Depends(get_store_mcp)):
+    if body.action == "clear":
+        return await mcp.call("clear_cart")
+    if not body.product_id:
+        raise HTTPException(422, "A product is required.")
+    if body.action == "remove":
+        return await mcp.call("remove_from_cart", product_id=body.product_id)
+    tool = "add_to_cart" if body.action == "add" else "update_cart_item"
+    return await mcp.call(tool, product_id=body.product_id, quantity=body.quantity)
+
+
+@router.get("/chat/checkout/review", response_model=CheckoutReview)
+async def chat_checkout_review(agent_id: str | None = None, mcp: StoreMCP = Depends(get_store_mcp)):
+    return await mcp.call("store_checkout_review", agent_id=agent_id)
+
+
+@router.post("/chat/checkout/agent")
+async def chat_agent_checkout(body: AgentPayment, mcp: StoreMCP = Depends(get_store_mcp)):
+    return await mcp.call("checkout", agent_id=body.agent_id, confirmed=True, expected_review=body.review_id)

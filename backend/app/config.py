@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     groq_model: str = "openai/gpt-oss-20b"
 
     mcp_public_url: str | None = None
+    store_mcp_url: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
