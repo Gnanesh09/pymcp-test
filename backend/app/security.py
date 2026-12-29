@@ -106,6 +106,12 @@ async def get_current_user(
     return user
 
 
+async def require_admin(user: dict = Depends(get_current_user)) -> None:
+    allowed_ids = {value.strip() for value in settings.admin_clerk_user_ids.split(",") if value.strip()}
+    if user["clerk_user_id"] not in allowed_ids:
+        raise HTTPException(403, "Store administrator access is required.")
+
+
 def hash_secret(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 

@@ -1,9 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { SignedIn, SignedOut, UserButton } from "@clerk/nextjs";
 import {
   Search,
+  Sparkles,
   ShoppingBag,
   Bot,
   ShieldCheck,
@@ -89,6 +91,13 @@ export default function HomePage() {
             </div>
 
             <div className="flex items-center gap-2 sm:gap-6">
+              <Link
+                href="/chat"
+                aria-label="Open Umon AI chat"
+                className="flex items-center gap-1.5 rounded-full bg-fuchsia-50 px-3 py-2 text-sm font-semibold text-fuchsia-800 hover:bg-fuchsia-100"
+              >
+                <Sparkles size={18} aria-hidden /> AI
+              </Link>
               <a
                 href="/cart"
                 className="flex items-center gap-1.5 rounded-full px-3 py-2 text-sm font-medium text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900"

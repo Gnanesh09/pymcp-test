@@ -1,0 +1,16 @@
+{
+  "name": "umon-aws-infrastructure",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "synth": "cdk synth",
+    "diff": "cdk diff",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "aws-cdk": "2.1152.0",
+    "aws-cdk-lib": "2.280.0",
+    "constructs": "10.8.1"
+  }
+}
