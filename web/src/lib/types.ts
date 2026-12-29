@@ -48,4 +48,9 @@ export type CheckoutReview = {
   policy: { decision: string; reason?: string } | null;
 };
 
-export type ChatReply = { message: string; cards: ChatCard[]; checkout: CheckoutReview | null };
+export type ChatReply = {
+  message: string;
+  cards: ChatCard[];
+  checkout: CheckoutReview | null;
+  cart_changed: boolean;
+};

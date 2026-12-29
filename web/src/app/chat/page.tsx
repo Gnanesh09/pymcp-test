@@ -13,7 +13,7 @@ import type { PaymentMethod } from "./CheckoutPanel";
 
 type Entry = ChatTurn & { cards?: ChatCard[] };
 
-const prompts = ["Help me plan breakfast for ₹300", "Find snacks under ₹200", "Track my orders"];
+const prompts = ["What do I need to make chapatis?", "Find snacks under ₹200", "Track my orders"];
 
 type RazorpayReceipt = {
   razorpay_order_id: string;
@@ -60,7 +60,7 @@ function StoreChat() {
           .join("\n").slice(0, 1800),
       }));
       const reply = await api.chat(content, history);
-      if (reply.checkout) setReview(reply.checkout);
+      if (reply.cart_changed || reply.checkout) setReview(reply.checkout);
       setEntries((previous) => [...previous, {
         role: "assistant", content: reply.message, cards: reply.cards,
       }]);
