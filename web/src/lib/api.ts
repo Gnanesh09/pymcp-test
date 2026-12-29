@@ -2,6 +2,7 @@
 
 import { useAuth } from "@clerk/nextjs";
 import { useMemo } from "react";
+import type { ChatReply, ChatTurn } from "./types";
 
 const baseUrl =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8001/api";
@@ -121,6 +122,12 @@ export function useUmonApi() {
 
   return useMemo(
     () => ({
+      chat: (message: string, history: ChatTurn[]) =>
+        authRequest<ChatReply>("/chat", {
+          method: "POST",
+          body: JSON.stringify({ message, history }),
+        }),
+
       // ======================================================
       // USER
       // ======================================================

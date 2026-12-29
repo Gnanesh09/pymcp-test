@@ -22,3 +22,16 @@ export type Product = {
 };
 
 export {};
+
+export type ChatTurn = { role: "user" | "assistant"; content: string };
+
+export type ChatCard = {
+  label: string;
+  detail: string;
+  reference: string | null;
+  href: string | null;
+  action: "add" | "update" | "remove" | "clear" | null;
+  quantity: number | null;
+};
+
+export type ChatReply = { message: string; cards: ChatCard[] };
