@@ -650,6 +650,11 @@ cd backend
 uvicorn app.main:app --reload --port 8001
 ```
 
+## Deploy on AWS
+
+See the [AWS deployment runbook](infra/aws/README.md) for Amplify Gen 3 Hosting,
+the ECS backend, and Agent Toolkit setup for the `umon` profile.
+
 ## In-store AI chat
 
 Run the existing backend from `backend` and the Next.js app from `web`. Add

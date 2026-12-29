@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     clerk_jwks_url: str
     clerk_issuer: str
     clerk_authorized_party: str | None = None
+    admin_clerk_user_ids: str = ""
 
     razorpay_key_id: str | None = None
     razorpay_key_secret: str | None = None

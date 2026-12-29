@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from .config import settings
 from .db import get_db
 from .models import public_agent
-from .security import get_current_user
+from .security import get_current_user, require_admin
 from .services import (
     add_to_cart,
     agent_stats,
@@ -564,7 +564,10 @@ class AdminProductUpdate(BaseModel):
     active: bool | None = None
 
 
-@router.get("/admin/dashboard")
+admin_router = APIRouter(dependencies=[Depends(require_admin)])
+
+
+@admin_router.get("/admin/dashboard")
 async def admin_dashboard_route():
     return {
         "success": True,
@@ -572,7 +575,7 @@ async def admin_dashboard_route():
     }
 
 
-@router.get("/admin/merchant")
+@admin_router.get("/admin/merchant")
 async def admin_merchant_route():
     return {
         "success": True,
@@ -581,7 +584,7 @@ async def admin_merchant_route():
     }
 
 
-@router.patch("/admin/merchant")
+@admin_router.patch("/admin/merchant")
 async def admin_merchant_update_route(
     body: AdminMerchantUpdate,
 ):
@@ -613,7 +616,7 @@ async def admin_merchant_update_route(
         ) from exc
 
 
-@router.get("/admin/products")
+@admin_router.get("/admin/products")
 async def admin_products_route(
     q: str = "",
     include_inactive: bool = True,
@@ -629,7 +632,7 @@ async def admin_products_route(
     }
 
 
-@router.post("/admin/products")
+@admin_router.post("/admin/products")
 async def admin_create_product_route(
     body: AdminProductCreate,
 ):
@@ -666,7 +669,7 @@ async def admin_create_product_route(
         ) from exc
 
 
-@router.patch(
+@admin_router.patch(
     "/admin/products/{product_id}"
 )
 async def admin_update_product_route(
@@ -718,7 +721,7 @@ async def admin_update_product_route(
         ) from exc
 
 
-@router.delete(
+@admin_router.delete(
     "/admin/products/{product_id}"
 )
 async def admin_delete_product_route(
@@ -742,7 +745,7 @@ async def admin_delete_product_route(
         ) from exc
 
 
-@router.get("/admin/orders")
+@admin_router.get("/admin/orders")
 async def admin_orders_route(
     status: str | None = None,
     payment_status: str | None = None,
@@ -760,7 +763,7 @@ async def admin_orders_route(
     }
 
 
-@router.get("/admin/payments")
+@admin_router.get("/admin/payments")
 async def admin_payments_route(
     status: str | None = None,
     payment_type: str | None = None,
@@ -778,7 +781,7 @@ async def admin_payments_route(
     }
 
 
-@router.get("/admin/users")
+@admin_router.get("/admin/users")
 async def admin_users_route(
     q: str = "",
     limit: int = 200,
@@ -793,7 +796,7 @@ async def admin_users_route(
     }
 
 
-@router.get("/admin/agents")
+@admin_router.get("/admin/agents")
 async def admin_agents_route(
     status: str | None = None,
     limit: int = 200,
@@ -808,7 +811,7 @@ async def admin_agents_route(
     }
 
 
-@router.get("/admin/audit")
+@admin_router.get("/admin/audit")
 async def admin_audit_route(
     result: str | None = None,
     action: str | None = None,
@@ -823,3 +826,6 @@ async def admin_audit_route(
                 limit=limit,
             ),
     }
+
+
+router.include_router(admin_router)
