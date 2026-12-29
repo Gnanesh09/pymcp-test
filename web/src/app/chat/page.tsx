@@ -54,15 +54,17 @@ function StoreChat() {
     setDraft("");
     setEntries([...entries, { role: "user", content }]);
     try {
-      const history = entries.slice(-10).map(({ role, content, cards }) => ({
+      const history = entries.slice(-10).map(({ role, content, cards, cart_changed }) => ({
         role,
+        cart_changed,
+        product_refs: cards?.flatMap((card) => card.action === "add" && card.reference ? [card.reference] : []),
         content: [content, ...(cards?.map((card) => `${card.label} (${card.reference ?? ""})`) ?? [])]
           .join("\n").slice(0, 1800),
       }));
       const reply = await api.chat(content, history);
       if (reply.cart_changed || reply.checkout) setReview(reply.checkout);
       setEntries((previous) => [...previous, {
-        role: "assistant", content: reply.message, cards: reply.cards,
+        role: "assistant", content: reply.message, cards: reply.cards, cart_changed: reply.cart_changed,
       }]);
     } catch (cause) {
       setEntries(entries);
@@ -94,6 +96,7 @@ function StoreChat() {
       setCompleted((previous) => ({ ...previous, [key]: true }));
       setEntries((previous) => [...previous, {
         role: "assistant",
+        cart_changed: true,
         content: card.action === "clear" ? "Your cart is empty." : `Cart updated for ${card.label}.`,
       }]);
     } catch (cause) {

@@ -1470,138 +1470,66 @@ async def add_to_cart(
     product_id: str,
     quantity: int,
 ) -> dict[str, Any]:
-    if quantity < 1:
-        raise ValueError(
-            "Quantity must be at least 1."
-        )
+    return await add_cart_items(owner_clerk_user_id, {product_id: quantity})
+
+
+async def add_cart_items(owner: str, quantities: dict[str, int]) -> dict[str, Any]:
+    """Validate every line before committing additions to the shared cart."""
+    if not quantities or any(quantity < 1 for quantity in quantities.values()):
+        raise ValueError("Quantity must be at least 1.")
 
     db = get_db()
+    products = await db.products.find({
+        "_id": {"$in": list(quantities)},
+        "merchant_id": settings.merchant_id,
+        "active": True,
+    }).to_list(length=len(quantities))
+    by_id = {product["_id"]: product for product in products}
+    if set(quantities) != by_id.keys():
+        raise ValueError("An item is no longer available. Ask me to refresh the combo.")
 
-    product = await db.products.find_one(
-        {
-            "_id":
-                product_id,
-            "merchant_id":
-                settings.merchant_id,
-            "active":
-                True,
-        }
-    )
+    for _attempt in range(3):
+        cart = await get_or_create_cart(owner)
+        items = {item["product_id"]: item for item in cart["items"]}
+        for product_id, quantity in quantities.items():
+            product = by_id[product_id]
+            existing = items.get(product_id, {})
+            new_quantity = int(existing.get("quantity", 0)) + quantity
+            stock = int(product.get("stock", 0))
+            if new_quantity > stock:
+                raise ValueError(
+                    f"Only {stock} units of {product['name']} are available, "
+                    f"including units already in your cart."
+                )
+            unit_price = int(product["price_paise"])
+            items[product_id] = {
+                **existing,
+                "product_id": product_id,
+                "name": product["name"],
+                "category": product["category"],
+                "quantity": new_quantity,
+                "unit_price_paise": unit_price,
+                "line_total_paise": new_quantity * unit_price,
+                "image": product.get("image"),
+            }
 
-    if not product:
-        raise ValueError(
-            "Product not found."
+        updated = recalc_cart({"items": list(items.values()), "updated_at": utc_now()})
+        result = await db.carts.update_one(
+            {"_id": cart["_id"], "owner_clerk_user_id": owner, "updated_at": cart.get("updated_at"),
+             "items": cart["items"]},
+            {"$set": updated},
         )
+        if result.matched_count:
+            for product_id, quantity in quantities.items():
+                await audit(
+                    owner_clerk_user_id=owner,
+                    action="CART_ITEM_ADDED",
+                    result="SUCCESS",
+                    metadata={"product_id": product_id, "quantity": quantity},
+                )
+            return _cart_payload(cart | updated)
 
-    cart = await get_or_create_cart(
-        owner_clerk_user_id
-    )
-
-    items = cart.get(
-        "items",
-        [],
-    )
-
-    target = next(
-        (
-            item
-            for item in items
-            if item.get(
-                "product_id"
-            ) == product_id
-        ),
-        None,
-    )
-
-    existing_quantity = (
-        int(
-            target.get(
-                "quantity",
-                0,
-            )
-        )
-        if target
-        else 0
-    )
-
-    new_quantity = (
-        existing_quantity
-        + quantity
-    )
-
-    stock = int(
-        product.get(
-            "stock",
-            0,
-        )
-    )
-
-    if stock < new_quantity:
-        raise ValueError(
-            f"Only {stock} units of "
-            f"{product['name']} are available."
-        )
-
-    unit_price = int(
-        product["price_paise"]
-    )
-
-    item = {
-        "product_id":
-            product_id,
-        "name":
-            product["name"],
-        "category":
-            product["category"],
-        "quantity":
-            new_quantity,
-        "unit_price_paise":
-            unit_price,
-        "line_total_paise":
-            new_quantity * unit_price,
-        "image":
-            product.get(
-                "image"
-            ),
-    }
-
-    if target:
-        target.update(item)
-    else:
-        items.append(item)
-
-    cart["items"] = items
-
-    recalc_cart(cart)
-
-    cart["updated_at"] = utc_now()
-
-    await db.carts.replace_one(
-        {
-            "_id":
-                cart["_id"],
-            "owner_clerk_user_id":
-                owner_clerk_user_id,
-        },
-        cart,
-    )
-
-    await audit(
-        owner_clerk_user_id=
-            owner_clerk_user_id,
-        action=
-            "CART_ITEM_ADDED",
-        result=
-            "SUCCESS",
-        metadata={
-            "product_id":
-                product_id,
-            "quantity":
-                quantity,
-        },
-    )
-
-    return _cart_payload(cart)
+    raise ValueError("Your cart changed while I was adding items. Please try again.")
 
 
 async def update_cart_item(

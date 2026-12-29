@@ -662,7 +662,7 @@ Sign in and select **AI** in the store header, or open `/chat`. Try “Suggest
 snacks under ₹200,” “Add two of the first item,” or “Show my orders.” Chat uses
 the same catalog, recommendations, cart, purchasing agents, and orders as the
 store and MCP. Ask for a dish to find its ingredients. A clear instruction
-like “Add two of the first item” updates the cart in chat. Product cards also
+like “Add two of the first item” or “Add two of each” updates the cart in chat. Product cards also
 offer add buttons. **Review
 checkout** shows live prices, delivery, and agent policy checks in chat.
 Confirm payment there with agent balance or open Razorpay's payment dialog.

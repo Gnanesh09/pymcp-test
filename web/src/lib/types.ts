@@ -23,7 +23,12 @@ export type Product = {
 
 export {};
 
-export type ChatTurn = { role: "user" | "assistant"; content: string };
+export type ChatTurn = {
+  role: "user" | "assistant";
+  content: string;
+  product_refs?: string[];
+  cart_changed?: boolean;
+};
 
 export type ChatCard = {
   label: string;

@@ -15,7 +15,7 @@ from .db import get_db
 from .langgraph_agent import run_shopping_assistant
 from .models import public_product
 from .security import get_current_user
-from .services import get_cart, get_recommendations, review_store_checkout, search_products
+from .services import add_cart_items, get_cart, get_recommendations, review_store_checkout, search_products
 
 router = APIRouter()
 
@@ -35,7 +35,12 @@ Choose one action:
 - suggest for other shopping goals, comparisons, occasions, or budgets
 - offer to inspect a known product, recommend for related items, or
   cart_recommendations for extras that complement the current basket
-- cart, add, update, remove, clear, checkout, or validate_checkout
+- cart, add, add_bundle, update, remove, clear, checkout, or validate_checkout
+- add_bundle for an explicit command to add the entire recommended group,
+  such as "add all 2 units" (quantity 2 for EACH product), "add the combo",
+  or "put both in my cart" if the most recent group contains two products.
+  Use add for a specific single item. Never request another confirmation for
+  a clear command to add a group. The server resolves the group from history.
 - orders, order, agents, agent, or activity
 - reply for greetings, clarifying questions, or unsupported requests
 
@@ -63,6 +68,8 @@ Message is only used for reply."""
 class Turn(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=1800, pattern=r"\S")
+    product_refs: list[str] = Field(default_factory=list, max_length=20)
+    cart_changed: bool = False
 
 
 class ChatRequest(BaseModel):
@@ -81,7 +88,7 @@ class Intent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal[
-        "search", "suggest", "recommend", "cart", "add", "update", "remove",
+        "search", "suggest", "recommend", "cart", "add", "add_bundle", "update", "remove",
         "clear", "checkout", "validate_checkout", "orders", "order", "agents", "agent",
         "activity", "categories", "offer", "cart_recommendations", "recipe", "reply",
     ]
@@ -176,7 +183,16 @@ async def groq_output(
 async def classify(body: ChatRequest) -> Intent:
     return await groq_output(Intent, [
         {"role": "system", "content": INSTRUCTIONS},
-        *(turn.model_dump() for turn in body.history),
+        *(
+            {
+                "role": turn.role,
+                "content": turn.content + (
+                    "\nSuggested product IDs: " + ", ".join(turn.product_refs)
+                    if turn.role == "assistant" and turn.product_refs else ""
+                ),
+            }
+            for turn in body.history
+        ),
         {"role": "user", "content": body.message},
     ])
 
@@ -359,13 +375,86 @@ async def add_requested_product(query: str, reference: str, quantity: int, user:
     return cart_reply(f'Added {quantity} × {product["name"]}.', result["cart"], changed=True)
 
 
+QUANTITY_WORDS = dict(zip(
+    ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"),
+    range(1, 11),
+))
+QUANTITY_TEXT = r"(?P<quantity>[0-9]{1,3}|" + "|".join(QUANTITY_WORDS) + r")"
+GROUP = r"(?:all(?: of)?(?: them| items| those| these)?|them all|the (?:whole )?(?:combo|bundle))"
+BUNDLE_COMMANDS = (
+    re.compile(rf"add {GROUP}(?: {QUANTITY_TEXT}(?: units?)?(?: each)?)?"),
+    re.compile(rf"add {QUANTITY_TEXT}(?: units?)? (?:of )?(?:each(?: item)?|{GROUP})"),
+)
+FOLLOW_UP = re.compile(r"(?:yesa?|yeah|yep|sure|go ahead|add them)(?: (?:please|add them|go ahead|do it))*")
+
+
+def explicit_bundle_quantity(message: str) -> int | None:
+    for pattern in BUNDLE_COMMANDS:
+        match = pattern.fullmatch(words(message).removeprefix("please ").removesuffix(" please"))
+        if match:
+            value = match["quantity"]
+            return (int(value) if value.isascii() and value.isdigit() else QUANTITY_WORDS[value]) if value else 1
+    return None
+
+
+def latest_product_group(history: list[Turn]) -> list[str]:
+    for turn in reversed(history):
+        if turn.role == "assistant" and turn.product_refs:
+            return list(dict.fromkeys(turn.product_refs))
+    return []
+
+
+def prior_bundle(body: ChatRequest) -> tuple[list[str], int] | None:
+    # Recover an earlier explicit request across a confirmation or an error.
+    # A successful cart change cancels the pending action.
+    for index in range(len(body.history) - 1, -1, -1):
+        turn = body.history[index]
+        if turn.role == "assistant" and turn.cart_changed:
+            break
+        if turn.role != "user" or FOLLOW_UP.fullmatch(words(turn.content)):
+            continue
+        quantity = explicit_bundle_quantity(turn.content)
+        if quantity is not None:
+            return latest_product_group(body.history[:index]), quantity
+        break
+    return None
+
+
+async def add_requested_bundle(refs: list[str], quantity: int, owner: str) -> ChatReply:
+    if not refs:
+        return ChatReply(message="Which products should I add? Ask me for a combo or name the items.")
+    if not 1 <= quantity <= 100:
+        return ChatReply(message="How many of each? Enter a quantity from 1 to 100.")
+    try:
+        cart = await add_cart_items(owner, dict.fromkeys(refs, quantity))
+    except ValueError as exc:
+        return ChatReply(message=f"I couldn’t add the combo. {exc}")
+
+    labels = {item["product_id"]: item["name"] for item in cart["items"]}
+    added = ", ".join(labels[ref] for ref in refs)
+    return cart_reply(f"Added {quantity} of each: {added}.", cart, changed=True)
+
+
 @router.post("/chat", response_model=ChatReply)
 async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
+    owner = user["clerk_user_id"]
+    quantity_requested = explicit_bundle_quantity(body.message)
+    if quantity_requested is not None:
+        return await add_requested_bundle(latest_product_group(body.history), quantity_requested, owner)
+
+    follow_up = FOLLOW_UP.fullmatch(words(body.message))
+    if follow_up:
+        pending = prior_bundle(body)
+        if pending:
+            return await add_requested_bundle(*pending, owner)
+        if words(body.message) == "add them":
+            return await add_requested_bundle(latest_product_group(body.history), 1, owner)
+        return ChatReply(message="What would you like me to do next? You can say “add the combo” to add the suggested items.")
+
     intent = await classify(body)
     action = intent.action
     query = (intent.query or "").strip()[:300]
     reference = (intent.reference or "").strip()[:140]
-    owner = user["clerk_user_id"]
     quantity = intent.quantity if intent.quantity is not None else 1
     price = intent.max_price
     budget = round(price * 100) if price is not None and 0 <= price <= 1_000_000 else None
@@ -377,6 +466,9 @@ async def chat(body: ChatRequest, user=Depends(get_current_user)) -> ChatReply:
 
     if action == "recipe":
         return await recipe_reply(query or "your dish", intent.ingredients, budget)
+
+    if action == "add_bundle":
+        return await add_requested_bundle(latest_product_group(body.history), quantity, owner)
 
     if action == "add":
         return await add_requested_product(query, reference, quantity, user)
